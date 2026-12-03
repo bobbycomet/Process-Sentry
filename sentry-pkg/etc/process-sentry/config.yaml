@@ -71,8 +71,9 @@ thresholds:
   memory_pressure_avg10: 10.0
 
   # CPU count used to normalize per-process CPU usage: physical or logical.
-  # Logical includes SMT threads; physical preserves the historical default.
-  cpu_count_mode: physical
+  # Logical (default) counts available CPUs including SMT. Both modes are
+  # capped by the daemon's affinity/cpuset and work beyond 64 CPUs.
+  cpu_count_mode: logical
 
 
 # -----------------------------------------------------------------------------
@@ -92,8 +93,8 @@ prediction:
   # 0.75 = throttle once the process has been bad 75% of the time.
   pre_throttle_confidence: 0.75
 
-  # Fraction of history samples that must show high CPU for pre-throttle to fire.
-  # Currently used internally to decide "trending" behaviour.
+  # Fraction of history samples that must exceed 80% of the CPU threshold
+  # before the history-based pre-throttle fires.
   pattern_match_threshold: 0.8
 
 
@@ -101,12 +102,12 @@ prediction:
 # ADAPTIVE LEARNING
 #
 # ProcessSentry maintains a per-process-name habit score (0.0–1.0) that
-# accumulates when a process is throttled and decays when it behaves.
+# increases once when a process enters a throttled episode and decays when it behaves.
 # Higher habit scores lower the effective threshold, making re-throttling
 # faster for known offenders.
 # -----------------------------------------------------------------------------
 learning:
-  # How much the habit score rises each time a process is throttled.
+  # How much the habit score rises when a process first enters throttling.
   # Higher = faster learning of bad actors. Range: 0.01–0.20.
   up_rate: 0.08
 
@@ -126,28 +127,28 @@ learning:
 # -----------------------------------------------------------------------------
 # CGROUP v2 INTEGRATION
 #
-# When cgroup v2 is available, ProcessSentry places throttled processes in a
-# dedicated slice (sentry.slice) and enforces hard CPU and I/O limits on top
-# of nice/ionice. This is more reliable than nice alone on modern kernels.
+# When delegated cgroup v2 controllers are available, ProcessSentry creates an
+# owned subtree under its service cgroup and one child cgroup per throttled
+# process. CPU quota is per process; quotas are percentages of one CPU core.
 #
-# Requires: cgroup v2 mounted at /sys/fs/cgroup, kernel ≥ 5.2.
-# If cgroup v2 is unavailable the daemon falls back to nice(15)/ionice silently.
+# Requires cgroup v2 and `Delegate=cpu io` on the systemd service. Otherwise
+# the daemon logs the reason and falls back to configured nice/ionice.
 # -----------------------------------------------------------------------------
 cgroup:
-  # CPU quota (%) applied to the sentry.slice when processes are throttled.
-  # 70 means throttled processes collectively may use at most 70% of one core.
+  # Set false to use nice/ionice only, without creating any cgroups.
+  enabled: true
+
+  # CPU quota (%) per throttled process; 70 means 0.7 CPU equivalents.
+  # Ten throttled processes may collectively use up to 7 CPU equivalents.
   # Reduce for more aggressive limiting (e.g. 50); increase to be more lenient.
   cpu_quota_throttled: 70
 
-  # CPU quota (%) for the slice when no throttling is active (effectively unlimited).
-  cpu_quota_normal: 100
+  # Relative CPU priority of each throttled child cgroup (1–10000, default 100).
+  cpu_weight_throttled: 100
 
-  # IO weight for throttled processes (1–10000, default kernel weight is 100).
-  # 10 = heavily de-prioritised I/O; increase toward 100 for lighter throttling.
+  # Relative I/O priority of each throttled child cgroup (1–10000, default 100).
+  # Lower values receive less I/O service under contention.
   io_weight_throttled: 10
-
-  # IO weight when not throttled (restore to normal kernel default).
-  io_weight_normal: 100
 
 
 # -----------------------------------------------------------------------------
@@ -275,10 +276,7 @@ exclusions:
 # Controls verbosity of /var/log/process-sentry.log.
 # Valid levels: DEBUG, INFO, WARNING, ERROR, CRITICAL
 #
-# Note: The log format and file path are compiled into the daemon. This section
-# is provided for documentation purposes; the daemon currently reads the log
-# level from this key if you add runtime support, otherwise change the
-# basicConfig call in the source.
+# Log level is applied at daemon startup; format and path remain fixed.
 # -----------------------------------------------------------------------------
 logging:
   # Set to DEBUG to see every throttle/unthrottle event and prediction decision.
@@ -290,9 +288,8 @@ logging:
 # -----------------------------------------------------------------------------
 # ADVANCED TUNING (optional)
 #
-# These keys are not read by the v3 source by default but are reserved for
-# future use or custom patches. Documented here for operators who extend the
-# daemon.
+# These settings tune maintenance intervals, process priorities, and polling
+# behavior without changing the main defaults.
 # -----------------------------------------------------------------------------
 advanced:
   # How old (seconds) a process entry must be before its metrics are pruned

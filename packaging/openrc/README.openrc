@@ -1,0 +1,21 @@
+Process Sentry OpenRC installation bundle
+=========================================
+
+Extract this archive from its root directory:
+
+    sudo tar -xzf resource-sentry-openrc_VERSION.tar.gz -C /
+
+Install Python 3, psutil, and PyYAML with your distribution's package manager.
+For Alpine Linux:
+
+    sudo apk add python3 py3-psutil py3-yaml
+
+Enable and start the service:
+
+    sudo rc-update add resource-sentry default
+    sudo rc-service resource-sentry start
+
+The bundle installs the daemon, its example configuration, and the OpenRC
+service at /etc/init.d/resource-sentry. Review
+/etc/process-sentry/config.yaml before starting if you want non-default
+behavior. To stop or disable the service, use rc-service or rc-update.

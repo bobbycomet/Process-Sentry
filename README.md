@@ -2,7 +2,7 @@
   <img src="https://github.com/bobbycomet/Process-Sentry/blob/main/sentry.png?raw=true" width="50%">
 </p>
 
-# Process Sentry v3.2.1
+# Process Sentry v3.3.0
 
 A predictive, adaptive process priority daemon for Linux.
 
@@ -17,15 +17,26 @@ ProcessSentry quietly watches your system in the background and automatically th
 
 ### Install the .deb package (recommended)
 
-[**Download sentry_3.2.1.deb**](https://github.com/bobbycomet/Process-Sentry/releases/download/v3.2.1/sentry_3.2.1.deb)
+[**Download sentry_3.3.0.deb**](https://github.com/bobbycomet/Process-Sentry/releases/download/v3.3.0/sentry_3.3.0.deb)
 
 ```bash
-sudo apt install ./sentry_3.2.1.deb
+sudo apt install ./sentry_3.3.0.deb
 ```
 
 Or open the .deb file with your distro's graphical package manager (GDebi, Discover, GNOME Software) and click Install. The service starts automatically and runs in the background from now on.
 
-The Debian package uses systemd only. OpenRC users can [download the standalone OpenRC service script](https://github.com/bobbycomet/Process-Sentry/releases/download/v3.2.1/resource-sentry.openrc); it is not installed by the `.deb`.
+The Debian package always uses systemd and does not include OpenRC files. OpenRC users can download the [OpenRC installation archive](https://github.com/bobbycomet/Process-Sentry/releases/download/v3.3.0/resource-sentry-openrc_3.3.0.tar.gz), which includes the daemon, default config, and init script:
+
+```bash
+sudo tar -xzf resource-sentry-openrc_3.3.0.tar.gz -C /
+sudo apk add python3 py3-psutil py3-yaml
+sudo rc-update add resource-sentry default
+sudo rc-service resource-sentry start
+```
+
+On other OpenRC distributions, install the equivalent Python 3, psutil, and
+PyYAML packages with that distribution's package manager. The archive includes
+additional installation notes at `/usr/share/doc/process-sentry/README.openrc`.
 
 ### Check that it's running
 
@@ -63,12 +74,13 @@ sudo rm /etc/no-auto-throttle
 When a process spikes in CPU usage, hammers the disk, or balloons in memory, ProcessSentry:
 
 1. Lowers its scheduling priority using `nice` (CPU) and `ionice` (disk I/O).
-2. Moves it into a cgroup slice (`sentry.slice`) with hard CPU quota and I/O weight limits, if your kernel supports cgroup v2.
-3. Optionally applies a soft memory ceiling (`memory.high`) to throttled processes when memory pressure is detected.
-4. Restores the process to normal as soon as it calms down.
-5. Remembers repeat offenders — processes that misbehave often get throttled faster next time.
+2. Moves it into its own child cgroup with a per-process CPU quota and CPU/I/O weights when delegated cgroup v2 controllers are available.
+3. Restores its original priorities and cgroup when it calms down.
+4. Remembers repeat offenders — a habit score increases once per throttling episode, not on every poll.
 
-It **never kills processes**. It never touches system-critical processes, audio servers, display compositors, your desktop shell, games, or [Appify](https://github.com/bobbycomet/appify) PWA apps. If something gets throttled that shouldn't be, see [Excluding Processes](https://github.com/bobbycomet/Process-Sentry/blob/main/sentry-pkg/etc/process-sentry/config.yaml). You can configure the file at any time; this file is set up for most general uses.
+The default 70% quota means each throttled process may use up to 0.7 of one CPU core; it is not 70% of the whole machine. Ten processes can collectively use up to seven CPU equivalents. The daemon detects CPUs available through its affinity/cpuset and does not impose an artificial CPU-count limit.
+
+Hard cgroup quotas require cgroup v2 plus delegated `cpu` and `io` controllers in the systemd service. Otherwise ProcessSentry logs the reason and uses `nice`/`ionice` priorities. It **never kills processes**. If something gets throttled that shouldn't be, see [Excluding Processes](https://github.com/bobbycomet/Process-Sentry/blob/main/sentry-pkg/etc/process-sentry/config.yaml).
 
 ---
 
@@ -86,7 +98,7 @@ To watch it live:
 sudo tail -f /var/log/process-sentry.log
 ```
 
-At the default `INFO` level, you'll see throttle/unthrottle events and habit saves. Switch to `DEBUG` in the config to see every decision the daemon makes.
+At the default `INFO` level, you'll see mode changes, cgroup fallback/setup, and habit saves. Switch to `DEBUG` in the config to see individual throttle/unthrottle events and prediction decisions.
 
 ---
 
@@ -118,7 +130,7 @@ A fully-documented example `config.yaml` is included in the package. The section
 | `thresholds` | CPU/I/O/memory/PSI limits that trigger throttling, with per-mode overrides |
 | `prediction` | How aggressively it pre-throttles known offenders |
 | `learning` | How fast habit scores rise, fall, and decay |
-| `cgroup` | CPU quota, I/O weight, and optional memory ceiling for throttled processes |
+| `cgroup` | Per-process CPU quota, CPU weight, and I/O weight for throttled processes |
 | `gaming` | Throttle-pause window and CPU threshold boost during gaming sessions |
 | `exclusions` | Processes that are never touched |
 | `appify_exempt` | Whether to exempt Appify PWA apps from throttling |
@@ -194,15 +206,6 @@ cgroup:
   io_weight_throttled: 30    # less aggressive I/O deprioritisation (default: 10)
 ```
 
-### Enable the memory cgroup ceiling
-
-By default, `memory_high_percent` is `0` (disabled). Set it to apply a soft RAM ceiling to throttled processes. Use with caution; setting it too low can cause thrashing inside the cgroup slice.
-
-```yaml
-cgroup:
-  memory_high_percent: 40    # throttled slice gets at most 40% of system RAM
-```
-
 ### Tune gaming behaviour
 
 When a game is detected, ProcessSentry pauses new throttle decisions for a configurable window and raises the CPU threshold so background work gets more headroom:
@@ -268,11 +271,11 @@ ProcessSentry keeps a habit score (0.0–1.0) for each process name, stored in:
 /var/lib/process-sentry/habits.yaml
 ```
 
-- Score **rises** (`up_rate`) each time a process gets throttled.
+- Score **rises** (`up_rate`) once when a process enters a throttled episode.
 - Score **falls** (`down_rate`) each cycle a process stays within limits.
 - Score **decays passively** (`decay_rate`) over time on a timed interval, so programs that eventually clean up their act stop being penalised.
 
-Once a process's habit score exceeds `pre_throttle_confidence` (default: `0.75`), it gets pre-emptively throttled at the start of each cycle, before it even spikes. A secondary trigger also fires early throttling if a process's recent CPU history average exceeds 80% of the current threshold, even if its habit score hasn't crossed the confidence threshold yet.
+Once a process's habit score exceeds `pre_throttle_confidence` (default: `0.75`), it gets pre-emptively throttled at the start of each cycle, before it even spikes. A secondary trigger fires when the configured fraction of recent CPU samples exceeds 80% of the current threshold, even if its habit score hasn't crossed the confidence threshold yet. `history_size` sets the rolling sample count.
 
 To reset all learned habits:
 
@@ -392,15 +395,14 @@ Then restart the service. Every throttle/unthrottle decision, every pre-throttle
 
 ### Disabling cgroup v2 (use nice/ionice only)
 
-Set quotas to passthrough values:
+Disable cgroup management explicitly:
 
 ```yaml
 cgroup:
-  cpu_quota_throttled: 100
-  io_weight_throttled: 100
+  enabled: false
 ```
 
-ProcessSentry will still apply `nice(15)` and `ionice` to throttled processes, just without the hard cgroup limits.
+ProcessSentry will still apply the configured `nice` and `ionice` priorities to throttled processes, just without hard cgroup limits.
 
 ### Disabling PSI memory pressure checks
 
@@ -444,7 +446,8 @@ prediction:
 | `/run/process-sentry.pid` | PID file (auto-managed) |
 | `/etc/no-auto-throttle` | Kill switch — create to pause, delete to resume |
 | `/etc/systemd/system/resource-sentry.service` | Systemd service unit |
-| `packaging/openrc/resource-sentry.openrc` | Standalone OpenRC service script (not included in the `.deb`) |
+| `packaging/openrc/resource-sentry.openrc` | OpenRC service definition used in the separate OpenRC archive |
+| `packaging/openrc/README.openrc` | OpenRC archive installation instructions |
 
 ---
 
@@ -465,6 +468,14 @@ prediction:
 **An Appify PWA is being throttled** — Ensure `appify_exempt: true` is set in your config (it is by default). If the issue persists, check that the app's browser process has `~/.pwa_manager/profiles/` in its command line with `ps aux | grep pwa_manager`.
 
 ---
+
+## What's New in v3.3.0
+
+- **Per-process CPU quotas** — Throttled processes now use separate cgroups, so the configured quota applies to each process rather than being shared by all throttled processes.
+- **Safer cgroup integration** — cgroups are created only in the delegated service subtree; unsupported systems use the configured `nice`/`ionice` fallback.
+- **Adaptive CPU detection** — CPU normalization uses the CPUs available through affinity/cpusets and has no hardcoded core-count ceiling.
+- **Learning and PID safety** — Habit scores rise once per throttling episode, and saved priorities are protected against PID reuse.
+- **Separate package builds** — GitHub Actions builds a systemd-only `.deb` and an OpenRC installation archive.
 
 ## What's New in v3.2.1
 
