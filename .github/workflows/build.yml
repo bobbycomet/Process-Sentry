@@ -1,0 +1,93 @@
+name: Build packages
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test daemon
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install psutil PyYAML
+      - name: Run tests and syntax checks
+        run: |
+          python -m unittest discover -s tests -v
+          python -m py_compile sentry-pkg/usr/local/bin/sentryv3.py
+          python -c 'import yaml; yaml.safe_load(open("sentry-pkg/etc/process-sentry/config.yaml"))'
+
+  build-deb:
+    name: Build systemd Debian package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify Debian package
+        run: |
+          set -euo pipefail
+          version="$(awk -F': ' '$1 == "Version" { print $2 }' sentry-pkg/DEBIAN/control)"
+          test -n "$version"
+          package="dist/sentry_${version}.deb"
+          mkdir -p dist
+          dpkg-deb --build --root-owner-group sentry-pkg "$package"
+          dpkg-deb --info "$package"
+          dpkg-deb --contents "$package" > dist/deb-contents.txt
+          grep -q 'etc/systemd/system/resource-sentry.service' dist/deb-contents.txt
+          if grep -q 'etc/init.d/resource-sentry' dist/deb-contents.txt; then
+            echo "The Debian package must not contain the OpenRC service."
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: systemd-deb
+          path: dist/sentry_*.deb
+          if-no-files-found: error
+
+  build-openrc:
+    name: Build OpenRC installation archive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble and verify OpenRC archive
+        run: |
+          set -euo pipefail
+          version="$(awk -F': ' '$1 == "Version" { print $2 }' sentry-pkg/DEBIAN/control)"
+          test -n "$version"
+          archive="dist/resource-sentry-openrc_${version}.tar.gz"
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+          mkdir -p dist
+          install -Dm755 sentry-pkg/usr/local/bin/sentryv3.py \
+            "$staging/usr/local/bin/sentryv3.py"
+          install -Dm644 sentry-pkg/etc/process-sentry/config.yaml \
+            "$staging/etc/process-sentry/config.yaml"
+          install -Dm755 packaging/openrc/resource-sentry.openrc \
+            "$staging/etc/init.d/resource-sentry"
+          install -Dm644 packaging/openrc/README.openrc \
+            "$staging/usr/share/doc/process-sentry/README.openrc"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "$archive" -C "$staging" .
+          tar -tzf "$archive" | sed 's#^\./##' > dist/openrc-contents.txt
+          grep -qx 'etc/init.d/resource-sentry' dist/openrc-contents.txt
+          grep -qx 'usr/local/bin/sentryv3.py' dist/openrc-contents.txt
+          if grep -q 'systemd' dist/openrc-contents.txt; then
+            echo "The OpenRC archive must not contain systemd units."
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openrc-archive
+          path: dist/resource-sentry-openrc_*.tar.gz
+          if-no-files-found: error
